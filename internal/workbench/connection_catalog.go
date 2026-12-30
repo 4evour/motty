@@ -134,6 +134,11 @@ type connectionRoute struct {
 	jumpPolicies []jumpPolicy
 }
 
+func (route connectionRoute) equal(other connectionRoute) bool {
+	return route.proxyKey == other.proxyKey && route.jumpPath == other.jumpPath &&
+		slices.EqualFunc(route.jumpPolicies, other.jumpPolicies, jumpPolicy.equal)
+}
+
 type jumpPolicy struct {
 	id              uint32
 	auth            hostAuth
@@ -389,7 +394,7 @@ func (catalog *hostCatalog) authenticationFor(host Host) sshconn.Authentication 
 func (catalog *hostCatalog) algorithmsFor(target Host, jumps []Host) map[string]sshconn.Algorithms {
 	var result map[string]sshconn.Algorithms
 	for _, host := range append([]Host{target}, jumps...) {
-		if algorithms := host.algorithms(); !algorithms.IsZero() && host.isSSH() {
+		if algorithms := host.algorithms(); !algorithms.IsZero() && host.Protocol.usesSSH() {
 			if result == nil {
 				result = make(map[string]sshconn.Algorithms)
 			}
@@ -631,6 +636,7 @@ func (catalog *hostCatalog) sshConfigFor(host, proxyHost Host, env connectEnv) (
 		InteractiveOnly:         host.InteractiveOnly,
 		InteractiveSFTP:         host.InteractiveOnly && !host.DeviceConsole && host.InteractiveSFTP,
 		ProbesRefused:           host.ProbesRefused,
+		NoProbes:                host.Protocol == protocolSFTP,
 		DeviceConsole:           host.DeviceConsole,
 		Notify:                  env.Notify,
 		DebugLog:                env.SSHDebugLog,
@@ -644,6 +650,7 @@ func (catalog *hostCatalog) sshConfigFor(host, proxyHost Host, env connectEnv) (
 	targetEndpoint := sshconn.Endpoint{Host: host.Address, Port: host.Port, User: catalog.login(host)}
 	config.Authentication[targetEndpoint] = catalog.authenticationFor(host)
 	config.KeepAlive = catalog.keepAliveFor(host)
+	config.KeepAlive.SendIgnore = host.tcpKeepAlive && config.KeepAlive.Interval > 0
 	var synced syncedHostKeys
 	if catalog.syncedHostKeys != nil {
 		synced = catalog.syncedHostKeys()

@@ -31,7 +31,10 @@ var hitSettingsRDPConfirmFiles = tree.ID(settingsHits, "rdp-confirm-files")
 
 // desktopFiles is a desktop session's side of that transfer.
 type desktopFiles struct {
-	receive desktopFileReceive
+	receive        desktopFileReceive
+	crossHostPaste *desktopFilePaste
+	upload         *guestUpload
+	paste          *guestPaste
 	// remote is the session when its protocol can take files, nil for one that
 	// cannot (VNC).
 	remote desktop.FileClipboard
@@ -51,11 +54,10 @@ type desktopFiles struct {
 	// another remote desktop, which the target may not have taken yet.
 	dropped, pasteAfter, pastePreparing bool
 
-	// receiving is how far the files the remote copied have been saved, while
-	// isReceiving; receiveText is its card's byte line.
-	receiving   desktop.FileProgress
-	isReceiving bool
-	receiveText transferText
+	// The progress card covers both incoming copies and outgoing drops.
+	progress     desktop.FileProgress
+	transferring bool
+	progressText transferText
 
 	// promised says the remote clipboard's files are on this computer's
 	// clipboard as promises, promiseVersion names the remote list they read,
@@ -266,6 +268,12 @@ func (state *State) dropDesktopFiles(view *desktopView, paths []string) {
 	if view.readOnly {
 		return
 	}
+	if guest, ok := view.session.(desktop.GuestFiles); ok {
+		if !view.ended {
+			state.sendGuestFiles(view, guest, paths)
+		}
+		return
+	}
 	if text, err := state.options.ClipboardText(); err == nil {
 		view.sentClip = text
 	}
@@ -337,7 +345,7 @@ func (state *State) pasteFiles(view *desktopView) bool {
 // has no paste timeout.
 func (state *State) pressPasteWhenOffered(view *desktopView, waitingPromise bool) bool {
 	if view.files.busy() {
-		state.cancelDesktopPaste(view)
+		state.resetDesktopPastePhase(view)
 		view.files.pasteAfter = true
 		view.files.pastePreparing = waitingPromise
 		if !waitingPromise {
@@ -349,6 +357,8 @@ func (state *State) pressPasteWhenOffered(view *desktopView, waitingPromise bool
 	}
 	if view.files.dropped || view.files.sentKey == view.files.offeredKey && view.files.sentKey != "" {
 		state.queueDesktopPaste(view)
+	} else {
+		state.cancelDesktopPaste(view)
 	}
 	return true
 }
@@ -535,55 +545,58 @@ func (state *State) finishFileOffers(view *desktopView) {
 		}
 	}
 	if files.pasteAfter && len(results) > 0 && !files.busy() {
-		preparing := files.pastePreparing
-		state.cancelDesktopPaste(view)
 		ready := pasted || files.offeredKey != "" && files.offeredKey == files.sentKey
 		if ready && state.ownsDesktopClipboard(view) {
-			if preparing {
-				if _, seq, ok := state.livePromisedFiles(); ok && promiseFilesKey(seq) == files.sentKey {
-					state.queueDesktopPaste(view)
-				}
-			} else if state.pasteClipboardCurrent(view) {
+			var current bool
+			if files.pastePreparing {
+				_, seq, ok := state.livePromisedFiles()
+				current = ok && promiseFilesKey(seq) == files.sentKey
+			} else {
+				current = state.pasteClipboardCurrent(view)
+			}
+			if current {
 				state.queueDesktopPaste(view)
+				return
 			}
 		}
+		state.cancelDesktopPaste(view)
 	}
 }
 
-// receivingFiles reports whether the session is saving files its remote copied,
-// which a progress card shows.
-func (view *desktopView) receivingFiles() bool {
-	return view != nil && !view.ended && view.files.isReceiving
+func (view *desktopView) transferringFiles() bool {
+	return view != nil && !view.ended && view.files.transferring
 }
 
 // pumpReceivingFiles reads how far the files the remote copied have been saved.
 func (state *State) pumpReceivingFiles(view *desktopView, receiver desktop.FileReceiver) {
 	progress, ok := receiver.ReceivingFiles()
 	files := &view.files
-	if ok == files.isReceiving && progress == files.receiving {
+	if ok == files.transferring && progress == files.progress {
 		return
 	}
-	files.receiving, files.isReceiving = progress, ok
+	files.progress, files.transferring = progress, ok
 	state.reportTransferProgress()
 }
 
-// declareDesktopReceiveCard is the progress card of files the remote copied
-// that are being saved here, before they are put on this computer's clipboard.
-func (state *State) declareDesktopReceiveCard(session *Session, slot int) {
+func (state *State) declareDesktopFileCard(session *Session, slot int) {
 	files := &session.desk.files
-	progress := files.receiving
+	progress := files.progress
+	title := state.messages.Tools.TransferReceiveTitle
+	if files.upload != nil {
+		title = state.messages.Tools.TransferSendTitle
+	}
 	state.declareProgressCard(slot, progressCard{
-		title: state.messages.Tools.TransferReceiveTitle, address: session.Address, name: progress.Name,
-		line: files.receiveText.format(progress.Done, progress.Size), fraction: progressFraction(progress.Done, progress.Size),
-		cancel: hitDesktopReceiveCancelFor.At(int(session.ID)),
+		title: title, address: session.Address, name: progress.Name,
+		line: files.progressText.format(progress.Done, progress.Size), fraction: progressFraction(progress.Done, progress.Size),
+		cancel: hitDesktopFileCancelFor.At(int(session.ID)),
 	})
 }
 
-// clickDesktopReceiveCancel is the cancel of that card, or the dismiss of the
+// clickDesktopFileCancel is the cancel of that card, or the dismiss of the
 // card of files waiting to be received: the files are not saved and this
 // computer's clipboard keeps what it held.
-func (state *State) clickDesktopReceiveCancel(id gfx.ID) bool {
-	n, ok := id.In(hitDesktopReceiveCancelFor)
+func (state *State) clickDesktopFileCancel(id gfx.ID) bool {
+	n, ok := id.In(hitDesktopFileCancelFor)
 	if !ok || n <= 0 {
 		return false
 	}
@@ -592,13 +605,17 @@ func (state *State) clickDesktopReceiveCancel(id gfx.ID) bool {
 		state.dropPendingRemoteFiles(session.desk)
 		return true
 	}
-	if !ok || !session.desk.receivingFiles() {
+	if !ok || !session.desk.transferringFiles() {
+		return true
+	}
+	if job := session.desk.files.upload; job != nil {
+		job.cancel()
 		return true
 	}
 	if receiver, ok := session.desk.session.(desktop.FileReceiver); ok {
 		receiver.CancelReceivingFiles()
 	}
-	session.desk.files.isReceiving = false
+	session.desk.files.transferring = false
 	state.status = state.messages.Tools.TransferCancelled
 	state.reportTransferProgress()
 	return true
@@ -768,7 +785,7 @@ func summarizeRemoteFiles(list desktop.ClipboardFileList) pendingRemoteFiles {
 // pendingRemoteFiles reports whether the session has a remote file list that
 // waits for the user, which a card shows.
 func (view *desktopView) pendingRemoteFiles() bool {
-	return view != nil && !view.ended && view.files.hasPending && !view.files.isReceiving
+	return view != nil && !view.ended && view.files.hasPending && !view.files.transferring
 }
 
 // dropPendingRemoteFiles forgets the waiting list and lets the server's data
@@ -796,7 +813,7 @@ func (state *State) declareDesktopPendingCard(session *Session, slot int) {
 	}
 	state.declareProgressCard(slot, progressCard{
 		title: m.DesktopFilesTitle, address: session.Address, name: name,
-		cancel:      hitDesktopReceiveCancelFor.At(int(session.ID)),
+		cancel:      hitDesktopFileCancelFor.At(int(session.ID)),
 		accept:      hitDesktopReceiveAcceptFor.At(int(session.ID)),
 		acceptLabel: m.DesktopFilesReceive,
 	})
