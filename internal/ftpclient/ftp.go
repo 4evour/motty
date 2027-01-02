@@ -52,6 +52,12 @@ type Config struct {
 	Timeout time.Duration
 	Dialer  Dialer
 
+	// VerifyCertificate lets the caller accept a server certificate that fails
+	// normal verification, such as a self-signed certificate on a local FTPS
+	// server. It receives the configured host:port and the leaf certificate in
+	// DER. A nil callback keeps normal verification only.
+	VerifyCertificate func(address string, der []byte) error
+
 	// tlsRootCAs is a test seam for loopback FTPS servers; nil uses system roots.
 	tlsRootCAs *x509.CertPool
 }
@@ -330,13 +336,57 @@ func (client *Client) startTLS(ctx context.Context) error {
 func (client *Client) secureControl(ctx context.Context) error {
 	name := client.serverName()
 	client.tlsSession = tls.NewLRUClientSessionCache(1)
-	secure := tls.Client(client.conn, &tls.Config{ServerName: name, MinVersion: tls.VersionTLS12, ClientSessionCache: client.tlsSession, RootCAs: client.config.tlsRootCAs})
+	secure := tls.Client(client.conn, client.tlsConfig(name, client.conn))
 	if err := secure.HandshakeContext(ctx); err != nil {
 		return fmt.Errorf("ftp: %w", err)
 	}
 	client.conn, client.br = secure, bufio.NewReader(secure)
 	client.secure = true
 	return nil
+}
+
+func (client *Client) tlsConfig(serverName string, conn net.Conn) *tls.Config {
+	config := &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12, ClientSessionCache: client.tlsSession, RootCAs: client.config.tlsRootCAs}
+	if client.config.VerifyCertificate != nil {
+		// The normal chain and hostname checks run in verifyTLSConnection so
+		// that the callback only decides certificates those checks rejected.
+		config.InsecureSkipVerify = true
+		config.VerifyConnection = func(state tls.ConnectionState) error {
+			return client.verifyTLSConnection(conn, serverName, state)
+		}
+	}
+	return config
+}
+
+func (client *Client) verifyTLSConnection(conn net.Conn, serverName string, state tls.ConnectionState) error {
+	if host, _, err := net.SplitHostPort(client.config.Address); err != nil || host == "" {
+		return fmt.Errorf("ftp: cannot verify a certificate for %q", client.config.Address)
+	}
+	if len(state.PeerCertificates) == 0 {
+		return errors.New("ftp: server presented no certificate")
+	}
+	options := x509.VerifyOptions{
+		DNSName:       serverName,
+		Roots:         client.config.tlsRootCAs,
+		Intermediates: x509.NewCertPool(),
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	for _, cert := range state.PeerCertificates[1:] {
+		options.Intermediates.AddCert(cert)
+	}
+	_, verifyErr := state.PeerCertificates[0].Verify(options)
+	if verifyErr == nil {
+		return nil
+	}
+	// A person may study the fingerprint before answering. The socket deadline
+	// armed for the handshake must not expire while that question is open.
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return err
+	}
+	if err := client.config.VerifyCertificate(client.config.Address, state.PeerCertificates[0].Raw); err != nil {
+		return fmt.Errorf("%w: %w", verifyErr, err)
+	}
+	return conn.SetDeadline(time.Now().Add(client.timeout))
 }
 
 func (client *Client) features() error {
@@ -1180,7 +1230,7 @@ func (client *Client) startLocked(line string, offset int64) (net.Conn, error) {
 	// connection happens after the command/reply, not before sending the command,
 	// otherwise servers that expect the command first deadlock.
 	if client.secure && code/100 == 1 {
-		secure := tls.Client(data, &tls.Config{ServerName: client.serverName(), MinVersion: tls.VersionTLS12, ClientSessionCache: client.tlsSession, RootCAs: client.config.tlsRootCAs})
+		secure := tls.Client(data, client.tlsConfig(client.serverName(), data))
 
 		_ = data.SetDeadline(time.Now().Add(client.timeout))
 		if err := secure.Handshake(); err != nil {

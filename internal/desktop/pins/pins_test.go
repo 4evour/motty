@@ -13,7 +13,7 @@ func TestPinsPersistTypedEndpointsAndForgetOnlyOneServer(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "rdp_certificates")
 	store := New(path)
 	first, second := Fingerprint([]byte("one")), Fingerprint([]byte("two"))
-	endpoints := []Endpoint{{RDP, "host:3389"}, {VNC, "host:3389"}, {VNC, "host:5900"}, {VNC, "[::1]:5900"}}
+	endpoints := []Endpoint{{RDP, "host:3389"}, {VNC, "host:3389"}, {VNC, "host:5900"}, {VNC, "[::1]:5900"}, {FTP, "host:2121"}}
 	for _, endpoint := range endpoints {
 		if got, err := store.Lookup(endpoint); got != "" || err != nil {
 			t.Fatalf("empty store: %q, %v", got, err)
@@ -44,6 +44,29 @@ func TestPinsPersistTypedEndpointsAndForgetOnlyOneServer(t *testing.T) {
 	}
 	if err := store.Remember(Endpoint{VNC, "bad host:5900"}, first, ""); err == nil {
 		t.Fatal("accepted an invalid endpoint")
+	}
+}
+
+func TestFTPPinsRemainSeparateFromLegacyRDPHostsNamedFTP(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rdp_certificates")
+	store := New(path)
+	fingerprint := Fingerprint([]byte("ftps certificate"))
+	ftp := Endpoint{FTP, "192.168.1.5:2121"}
+	if err := store.Remember(ftp, fingerprint, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Remember(Endpoint{RDP, "ftp:3389"}, fingerprint, ""); err != nil {
+		t.Fatal(err)
+	}
+	reopened := New(path)
+	if got, err := reopened.Lookup(ftp); err != nil || got != fingerprint {
+		t.Fatalf("FTPS pin: %q, %v", got, err)
+	}
+	if got, err := reopened.Lookup(Endpoint{RDP, "ftp:3389"}); err != nil || got != fingerprint {
+		t.Fatalf("legacy RDP host named ftp: %q, %v", got, err)
+	}
+	if got, err := reopened.Lookup(Endpoint{FTP, "host:3389"}); err != nil || got != "" {
+		t.Fatalf("legacy RDP pin reused by FTPS: %q, %v", got, err)
 	}
 }
 
