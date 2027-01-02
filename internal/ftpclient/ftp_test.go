@@ -2,6 +2,7 @@ package ftpclient
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -1275,6 +1276,203 @@ func TestFTPSImplicitTLS(t *testing.T) {
 		t.Fatalf("entries %v: %v", entries, err)
 	}
 }
+
+// An implicit FTPS server using a certificate outside the system roots (as a
+// phone's file server does) reaches certificate verification. Without a trust
+// callback the client must keep rejecting it rather than fall back to clear
+// text or silently accept it.
+func TestFTPSImplicitTLS_UntrustedCertificateRejectedByDefault(t *testing.T) {
+	s := newFTPSFake(t, false)
+	addr := "127.0.0.1:2121"
+	_, err := Dial(context.Background(), Config{
+		Address: addr, User: "u", Password: "p", TLS: TLSImplicit,
+		Dialer: func(ctx context.Context, address string) (net.Conn, error) {
+			if address == addr {
+				client, handler := net.Pipe()
+				go func() {
+					secure := tls.Server(handler, s.tlsConf)
+					if err := secure.Handshake(); err != nil {
+						_ = handler.Close()
+						return
+					}
+					s.handleControl(secure)
+				}()
+				return client, nil
+			}
+			return s.dialData(ctx, address)
+		},
+	})
+	if err == nil {
+		t.Fatal("an untrusted implicit FTPS certificate was accepted")
+	}
+	var certificate *tls.CertificateVerificationError
+	if !errors.As(err, &certificate) {
+		t.Fatalf("error = %T %v, want a certificate verification error", err, err)
+	}
+	t.Logf("untrusted implicit FTPS rejected: %v", err)
+}
+
+func TestFTPSImplicitTLS_UntrustedCertificateCanBeVerified(t *testing.T) {
+	s := newFTPSFake(t, true)
+	var mu sync.Mutex
+	addresses := []string{}
+	certificates := [][]byte{}
+	c := s.dial(t, Config{
+		TLS: TLSImplicit,
+		VerifyCertificate: func(address string, der []byte) error {
+			mu.Lock()
+			defer mu.Unlock()
+			addresses = append(addresses, address)
+			certificates = append(certificates, append([]byte(nil), der...))
+			if address != "127.0.0.1:21" {
+				return fmt.Errorf("address = %q, want 127.0.0.1:21", address)
+			}
+			if !bytes.Equal(der, s.cert.Leaf.Raw) {
+				return errors.New("callback received a different certificate")
+			}
+			return nil
+		},
+	})
+	if !c.TLS() {
+		t.Fatal("no TLS")
+	}
+	entries, err := c.ReadDir("/")
+	if err != nil || len(entries) != 1 || entries[0].Name != "hello.txt" {
+		t.Fatalf("entries %v: %v", entries, err)
+	}
+	stream, err := c.OpenRead("/hello.txt", 0)
+	if err != nil {
+		t.Fatalf("OpenRead: %v", err)
+	}
+	body, err := io.ReadAll(stream)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("Close stream: %v", err)
+	}
+	if string(body) != "hello" {
+		t.Fatalf("body = %q", body)
+	}
+	mu.Lock()
+	calls := len(addresses)
+	mu.Unlock()
+	if calls < 2 {
+		t.Fatalf("certificate callback called %d times, want control and data connections verified", calls)
+	}
+}
+
+func TestFTPSImplicitTLS_TrustedCertificateSkipsVerifier(t *testing.T) {
+	s := newFTPSFake(t, true)
+	pool := x509.NewCertPool()
+	pool.AddCert(s.cert.Leaf)
+	asked := false
+	c := s.dial(t, Config{
+		TLS: TLSImplicit, tlsRootCAs: pool,
+		VerifyCertificate: func(string, []byte) error {
+			asked = true
+			return errors.New("a normally verified certificate must not ask")
+		},
+	})
+	if entries, err := c.ReadDir("/"); err != nil || len(entries) != 1 {
+		t.Fatalf("entries %v: %v", entries, err)
+	}
+	if asked {
+		t.Fatal("certificate callback was called for a normally verified certificate")
+	}
+}
+
+func TestFTPSImplicitTLS_SlowCertificateApprovalDoesNotTimeOut(t *testing.T) {
+	s := newFTPSFake(t, true)
+	calls := 0
+	c := s.dial(t, Config{
+		TLS: TLSImplicit, Timeout: 500 * time.Millisecond,
+		VerifyCertificate: func(string, []byte) error {
+			calls++
+			time.Sleep(700 * time.Millisecond)
+			return nil
+		},
+	})
+	if entries, err := c.ReadDir("/"); err != nil || len(entries) != 1 {
+		t.Fatalf("entries %v: %v", entries, err)
+	}
+	if calls < 2 {
+		t.Fatalf("certificate callback called %d times, want control and data approvals", calls)
+	}
+}
+
+func TestFTPSImplicitTLS_VerifierCanReject(t *testing.T) {
+	s := newFTPSFake(t, false)
+	addr := "127.0.0.1:2121"
+	denied := errors.New("certificate refused")
+	_, err := Dial(context.Background(), Config{
+		Address: addr, User: "u", Password: "p", TLS: TLSImplicit,
+		VerifyCertificate: func(string, []byte) error { return denied },
+		Dialer: func(ctx context.Context, address string) (net.Conn, error) {
+			if address == addr {
+				client, handler := net.Pipe()
+				go func() {
+					secure := tls.Server(handler, s.tlsConf)
+					if err := secure.Handshake(); err != nil {
+						_ = handler.Close()
+						return
+					}
+					s.handleControl(secure)
+				}()
+				return client, nil
+			}
+			return s.dialData(ctx, address)
+		},
+	})
+	if !errors.Is(err, denied) {
+		t.Fatalf("error = %T %v, want refusal from certificate callback", err, err)
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	if !errors.As(err, &unknownAuthority) {
+		t.Fatalf("error = %T %v, lost the original certificate verification failure", err, err)
+	}
+}
+
+func TestVerifyTLSConnectionRejectsAddressWithoutPort(t *testing.T) {
+	client := &Client{config: Config{Address: "ftp.example.com"}, timeout: time.Second}
+	if err := client.verifyTLSConnection(nil, "ftp.example.com", tls.ConnectionState{DidResume: true}); err == nil {
+		t.Fatal("certificate verification accepted an address without host:port")
+	}
+}
+
+func TestFTPSExplicitTLS_HostnameMismatchCanBeVerified(t *testing.T) {
+	s := newFTPSFake(t, false)
+	addr := "localhost:21"
+	called := 0
+	_, err := Dial(context.Background(), Config{
+		Address: addr, User: "u", Password: "p", TLS: TLSRequired,
+		VerifyCertificate: func(address string, der []byte) error {
+			called++
+			if address != addr {
+				t.Errorf("address = %q, want %q", address, addr)
+			}
+			if !bytes.Equal(der, s.cert.Leaf.Raw) {
+				t.Error("callback received a different certificate")
+			}
+			return nil
+		},
+		Dialer: func(ctx context.Context, address string) (net.Conn, error) {
+			if address == addr {
+				client, handler := net.Pipe()
+				go s.handleControl(handler)
+				return client, nil
+			}
+			return s.dialData(ctx, address)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Dial with hostname mismatch accepted by callback: %v", err)
+	}
+	if called != 1 {
+		t.Fatalf("certificate callback called %d times, want 1", called)
+	}
+}
+
 func TestFTPSExplicitTLS_SuccessWithSessionReuse(t *testing.T) {
 	s := newFTPSFake(t, true)
 	pool := x509.NewCertPool()

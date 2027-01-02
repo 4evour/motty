@@ -3,10 +3,13 @@ package workbench
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"path/filepath"
 	"strconv"
 	"sync"
 
+	"motty/internal/desktop/pins"
 	"motty/internal/ftpclient"
 	"motty/internal/sftpclient"
 	"motty/internal/sshconn"
@@ -27,6 +30,8 @@ import (
 // errFTPTerminal is what an FTP host says to a request for a shell.
 var errFTPTerminal = errors.New("workbench: an FTP host has no terminal")
 
+const ftpCertificateType = "FTPS certificate (X.509)"
+
 type ftpConn struct {
 	host   Host
 	notify func()
@@ -36,11 +41,18 @@ type ftpConn struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 
-	mu       sync.Mutex
-	status   sshconn.Status
-	sessions []*ftpclient.Client
-	initial  *ftpclient.Client
-	password string
+	certMu       sync.Mutex // serializes certificate questions from parallel sessions
+	mu           sync.Mutex
+	status       sshconn.Status
+	sessions     []*ftpclient.Client
+	initial      *ftpclient.Client
+	password     string
+	certs        *pins.Store
+	identityFile string
+	trusted      map[string]bool // accepted for this FTP connection, including connect-once choices
+	certAnswers  chan certReply
+	certAsking   bool
+	certAsked    int
 	// attempt and prompt number the questions this connection has published, the
 	// way an SSH transport's do: the window tells a fresh question from the answer
 	// it already gave by the prompt number alone.
@@ -55,34 +67,43 @@ func (state *State) newFTPConn(host Host, notify func()) *ftpConn {
 	needsPassword := host.User != "anonymous" || host.linkPassword != ""
 	host.linkPassword = ""
 	ctx, cancel := context.WithCancel(context.Background())
-	open := state.openFTP
-	if open == nil {
-		open = state.ftpDialer(host)
-	}
-	conn := &ftpConn{host: host, notify: notify, open: open, ctx: ctx, cancel: cancel,
-		answers: make(chan []string, 1),
+	conn := &ftpConn{host: host, notify: notify, ctx: ctx, cancel: cancel,
+		answers: make(chan []string, 1), trusted: map[string]bool{},
 		status: sshconn.Status{Version: 1, Phase: sshconn.PhaseConnecting,
 			Endpoint: sshconn.Endpoint{Host: host.Address, Port: host.Port, User: state.login(host)}}}
+	if state.options.KnownHostsPath != "" {
+		conn.identityFile = filepath.Join(filepath.Dir(state.options.KnownHostsPath), rdpCertificatesFile)
+		conn.certs = pins.New(conn.identityFile)
+	}
+	conn.open = state.openFTP
+	if conn.open == nil {
+		conn.open = state.ftpDialer(host, conn.verifyCertificate)
+	}
 	go conn.run(needsPassword)
 	return conn
 }
 
 // Freeze the proxy and timeout on the UI thread for control and data sockets.
-func (state *State) ftpDialer(host Host) func(context.Context, Host, string) (*ftpclient.Client, error) {
+func (state *State) ftpDialer(host Host, verify func(address string, der []byte) error) func(context.Context, Host, string) (*ftpclient.Client, error) {
 	var proxy *sshconn.Proxy
 	if state.options.DialDirect == nil {
 		proxy = state.proxyForHost(host)
 	}
-	return state.hostCatalog.ftpDialer(host, proxy, state.options.DialDirect)
+	return state.hostCatalog.ftpDialerWithVerify(host, proxy, state.options.DialDirect, verify)
 }
 
 func (catalog *hostCatalog) ftpDialer(host Host, proxy *sshconn.Proxy, direct func(context.Context, string, string) (net.Conn, error)) func(context.Context, Host, string) (*ftpclient.Client, error) {
+	return catalog.ftpDialerWithVerify(host, proxy, direct, nil)
+}
+
+func (catalog *hostCatalog) ftpDialerWithVerify(host Host, proxy *sshconn.Proxy, direct func(context.Context, string, string) (net.Conn, error), verify func(address string, der []byte) error) func(context.Context, Host, string) (*ftpclient.Client, error) {
 	config := ftpclient.Config{
-		Address:  net.JoinHostPort(host.Address, strconv.Itoa(int(host.Port))),
-		User:     host.User,
-		TLS:      host.FTPMode,
-		Encoding: host.Encoding,
-		Timeout:  catalog.connectionTimeout,
+		Address:           net.JoinHostPort(host.Address, strconv.Itoa(int(host.Port))),
+		User:              host.User,
+		TLS:               host.FTPMode,
+		Encoding:          host.Encoding,
+		Timeout:           catalog.connectionTimeout,
+		VerifyCertificate: verify,
 	}
 	if direct != nil {
 		config.Dialer = func(ctx context.Context, address string) (net.Conn, error) { return direct(ctx, "tcp", address) }
@@ -97,6 +118,142 @@ func (catalog *hostCatalog) ftpDialer(host Host, proxy *sshconn.Proxy, direct fu
 		c.Password = password
 		return ftpclient.Dial(ctx, c)
 	}
+}
+
+// verifyCertificate asks before trusting an FTPS certificate that normal
+// verification rejected. A saved pin passes without asking; a changed
+// certificate warns with the previous fingerprint unless the user updates it.
+func (conn *ftpConn) verifyCertificate(address string, der []byte) error {
+	endpoint := pins.Endpoint{Protocol: pins.FTP, Address: address}
+	fingerprint := pins.Fingerprint(der)
+	trustedName := endpoint.String() + "\x00" + fingerprint
+	previous, trusted, err := conn.certificateTrust(endpoint, fingerprint, trustedName)
+	if err != nil || trusted {
+		return err
+	}
+	conn.certMu.Lock()
+	defer conn.certMu.Unlock()
+	previous, trusted, err = conn.certificateTrust(endpoint, fingerprint, trustedName)
+	if err != nil || trusted {
+		return err
+	}
+	info := sshconn.HostKeyInfo{Address: address, Type: ftpCertificateType, Fingerprint: fingerprint, File: conn.identityFile, Changed: previous != ""}
+	if previous != "" {
+		info.Known = []string{previous}
+	}
+	answers := make(chan certReply, 1)
+	conn.mu.Lock()
+	if conn.ctx.Err() != nil {
+		conn.mu.Unlock()
+		return sshconn.ErrCanceled
+	}
+	previousStatus := conn.status
+	cancelPrompt := func() {
+		conn.mu.Lock()
+		defer conn.mu.Unlock()
+		if !conn.certAsking || conn.certAnswers != answers {
+			return
+		}
+		conn.certAsking, conn.certAnswers = false, nil
+		if conn.status.Phase != sshconn.PhaseHostKeyPrompt {
+			return
+		}
+		next := previousStatus
+		next.Version = conn.status.Version + 1
+		next.Err = sshconn.ErrCanceled
+		conn.status = next
+	}
+	conn.certAsked++
+	conn.prompt++
+	conn.certAsking = true
+	conn.certAnswers = answers
+	conn.status.Version++
+	conn.status.Phase = sshconn.PhaseHostKeyPrompt
+	conn.status.Err = nil
+	conn.status.Prompt = conn.prompt
+	conn.status.Attempt = conn.certAsked
+	conn.status.Questions = nil
+	conn.status.HostKey = info
+	conn.mu.Unlock()
+	if conn.notify != nil {
+		conn.notify()
+	}
+	var reply certReply
+	select {
+	case reply = <-answers:
+	case <-conn.ctx.Done():
+		cancelPrompt()
+		if conn.notify != nil {
+			conn.notify()
+		}
+		return sshconn.ErrCanceled
+	}
+	conn.mu.Lock()
+	if conn.ctx.Err() != nil {
+		conn.mu.Unlock()
+		cancelPrompt()
+		if conn.notify != nil {
+			conn.notify()
+		}
+		return sshconn.ErrCanceled
+	}
+	conn.certAsking = false
+	conn.certAnswers = nil
+	rejectedKey := conn.status.HostKey
+	next := previousStatus
+	next.Version = conn.status.Version + 1
+	if !reply.accept {
+		next.HostKey = rejectedKey
+	}
+	conn.status = next
+	conn.mu.Unlock()
+	if conn.notify != nil {
+		conn.notify()
+	}
+	if !reply.accept {
+		if previous != "" {
+			return fmt.Errorf("%w: FTPS certificate changed; previously trusted %s, presented %s", sshconn.ErrHostKeyRejected, previous, fingerprint)
+		}
+		return sshconn.ErrHostKeyRejected
+	}
+	if reply.save {
+		if conn.certs == nil {
+			return errors.New("server identity store is unavailable")
+		}
+		if err := conn.certs.Remember(endpoint, fingerprint, previous); err != nil {
+			return fmt.Errorf("remembering the server identity: %w", err)
+		}
+	}
+	conn.mu.Lock()
+	conn.trusted[trustedName] = true
+	conn.mu.Unlock()
+	return nil
+}
+
+// certificateTrust checks the per-connection trust and the saved pin. It
+// returns the previous pin (if any) when this certificate still needs a
+// decision.
+func (conn *ftpConn) certificateTrust(endpoint pins.Endpoint, fingerprint, trustedName string) (string, bool, error) {
+	conn.mu.Lock()
+	known := conn.trusted[trustedName]
+	conn.mu.Unlock()
+	if known {
+		return "", true, nil
+	}
+	if conn.certs == nil {
+		return "", false, nil
+	}
+	pinned, err := conn.certs.Lookup(endpoint)
+	if err != nil {
+		return "", false, fmt.Errorf("reading the trusted server identities: %w", err)
+	}
+	if pinned == fingerprint {
+		conn.mu.Lock()
+		conn.trusted[trustedName] = true
+		conn.mu.Unlock()
+		return "", true, nil
+	}
+	return pinned, false, nil
 }
 
 func (conn *ftpConn) run(needsPassword bool) {
@@ -252,10 +409,36 @@ func (conn *ftpConn) Status() sshconn.Status {
 	return conn.status
 }
 
-// TrustHostKey, RejectHostKey, SubmitKeyPassphrase and SkipIdentity answer the
-// questions an FTP connection never asks.
-func (conn *ftpConn) TrustHostKey(bool)          {}
-func (conn *ftpConn) RejectHostKey()             {}
+// TrustHostKey and RejectHostKey answer the FTPS certificate question.
+func (conn *ftpConn) TrustHostKey(save bool) {
+	conn.mu.Lock()
+	asking := conn.certAsking
+	answers := conn.certAnswers
+	conn.mu.Unlock()
+	if !asking || answers == nil {
+		return
+	}
+	select {
+	case answers <- certReply{accept: true, save: save}:
+	default:
+	}
+}
+
+func (conn *ftpConn) RejectHostKey() {
+	conn.mu.Lock()
+	asking := conn.certAsking
+	answers := conn.certAnswers
+	conn.mu.Unlock()
+	if !asking || answers == nil {
+		return
+	}
+	select {
+	case answers <- certReply{}:
+	default:
+	}
+}
+
+// SubmitKeyPassphrase and SkipIdentity answer questions an FTP connection never asks.
 func (conn *ftpConn) SubmitKeyPassphrase(string) {}
 func (conn *ftpConn) SkipIdentity()              {}
 
@@ -280,6 +463,7 @@ func (conn *ftpConn) Cancel() {
 	conn.sessions = nil
 	conn.initial = nil
 	conn.password = ""
+	conn.certAsking, conn.certAnswers = false, nil
 	conn.status.Version++
 	conn.status.Phase = sshconn.PhaseClosed
 	conn.mu.Unlock()
