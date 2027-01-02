@@ -607,7 +607,7 @@ func (state *State) uploadToTerminalWithRZ(upload terminalDrop, paths []string) 
 		dropDirectory: state.dropDirectoryLabel(upload),
 		dropTotal:     len(paths),
 		sources:       opened,
-		engine:        zmodem.NewSender(files, zmodem.SendOptions{}),
+		engine:        newTerminalUploadSender(session, files),
 		bytes:         total,
 	}
 	job.store(rzszSnapshot(session, job))
@@ -734,7 +734,7 @@ func (state *State) terminalTakesPaths(x, y float32) bool {
 		return false
 	}
 	session, ok := state.sessionByIDPointer(state.activeSessionID)
-	return ok && session.isLocal() && session.term != nil && session.term.shell != nil
+	return ok && session.isLocal() && (session.containerCommand == "" || session.commandSeesHostFiles) && session.term != nil && session.term.shell != nil
 }
 
 // clearDrop ends a hover over the panel or a terminal and reports whether
@@ -786,10 +786,10 @@ func (state *State) clearDropExcept(keep *sftpView) bool {
 	return changed
 }
 
-// quotedPaths makes paths safe to type into the shell of this computer. A shell
-// in a WSL distribution takes the paths as that distribution names them, quoted
+// quotedPaths makes paths safe to type into the local shell's command language.
+// A shell in a WSL distribution takes the paths as that distribution names them, quoted
 // for a POSIX shell; one that cannot be named there is typed as it is.
-func quotedPaths(paths []string, distro string) string {
+func quotedPaths(paths []string, distro string, kind shellkind.Kind) string {
 	quoted := make([]string, len(paths))
 	for index, p := range paths {
 		switch {
@@ -798,7 +798,14 @@ func quotedPaths(paths []string, distro string) string {
 				p = linux
 			}
 			quoted[index] = shellQuote(p)
-		case runtime.GOOS == "windows":
+		case kind == shellkind.PowerShell:
+			// Double quotes evaluate $() and variables. PowerShell also treats
+			// typographic single quotes as delimiters, so double those too.
+			quoted[index] = "'" + strings.NewReplacer(
+				"'", "''", "\u2018", "\u2018\u2018", "\u2019", "\u2019\u2019",
+				"\u201a", "\u201a\u201a", "\u201b", "\u201b\u201b",
+			).Replace(p) + "'"
+		case kind == shellkind.Cmd || kind != shellkind.POSIX && runtime.GOOS == "windows":
 			quoted[index] = `"` + strings.ReplaceAll(p, `"`, `""`) + `"`
 		default:
 			quoted[index] = shellQuote(p)

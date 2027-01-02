@@ -106,6 +106,8 @@ type SSHSettings struct {
 	IdentityFiles []string
 	Proxy         *OutboundProxy
 	Jump          *SSHJump
+	// Keep the automatic authentication defaults after an imported key hint.
+	KeepDefaultIdentities bool
 }
 
 type OutboundProxy struct {
@@ -402,13 +404,9 @@ func parseINI(text string) ini {
 		if line == "" || line[0] == ';' || line[0] == '#' {
 			continue
 		}
-		if line[0] == '[' {
-			end := strings.IndexByte(line, ']')
-			if end < 0 {
-				continue
-			}
+		if name, ok := iniSectionName(line); ok {
 			file.sections = append(file.sections, iniSection{
-				name: line[1:end], values: map[string]string{}, raw: map[string]string{},
+				name: name, values: map[string]string{}, raw: map[string]string{},
 			})
 			current = len(file.sections) - 1
 			continue
@@ -429,6 +427,20 @@ func parseINI(text string) ini {
 		section.values[strings.ToLower(key)] = strings.TrimSpace(value)
 	}
 	return file
+}
+
+// iniSectionName allows a trailing comment after a section header. Other
+// trailing text may be part of a bracket-prefixed bookmark assignment.
+func iniSectionName(line string) (string, bool) {
+	if line[0] != '[' {
+		return "", false
+	}
+	name, tail, ok := strings.Cut(line[1:], "]")
+	if !ok {
+		return "", false
+	}
+	tail = strings.TrimSpace(tail)
+	return name, tail == "" || tail[0] == ';' || tail[0] == '#'
 }
 
 func (file ini) section(name string) (iniSection, bool) {
@@ -709,6 +721,9 @@ func puttyBypassesProxy(host string, values map[string]string) bool {
 		return true
 	}
 	return slices.ContainsFunc(puttyExclusions(values), func(rule string) bool {
+		if rule == "" {
+			return false
+		}
 		if suffix, ok := strings.CutPrefix(rule, "*"); ok {
 			return strings.HasSuffix(host, suffix)
 		}
@@ -723,6 +738,9 @@ func puttyBypass(host string, values map[string]string) (bypass, lost []string) 
 		bypass = []string{"localhost", "127.0.0.0/8", "::1"}
 	}
 	for _, rule := range puttyExclusions(values) {
+		if rule == "" {
+			continue
+		}
 		entry, ok := puttyBypassEntry(rule)
 		// Motty's *.example.com is also example.com itself, PuTTY's is not.
 		if !ok || strings.EqualFold(entry, "*."+host) || len(entry) > maxBypassEntryLength || len(bypass) >= maxBypassEntries {
@@ -738,7 +756,7 @@ func puttyBypass(host string, values map[string]string) (bypass, lost []string) 
 // *.example.com stay as they are, and 192.168.* is 192.168.0.0/16.
 func puttyBypassEntry(rule string) (string, bool) {
 	// A leading dot is a literal prefix here but a domain suffix in Motty.
-	if strings.HasPrefix(rule, ".") {
+	if rule == "" || strings.HasPrefix(rule, ".") {
 		return "", false
 	}
 	if !strings.Contains(rule, "*") {
@@ -802,7 +820,8 @@ func parsePuTTYRegistry(text, source string) Result {
 		values map[string]string
 		inKey  bool
 		flush  = func() {
-			if inKey && values != nil {
+			// PuTTY treats this reserved profile as defaults for new sessions.
+			if inKey && values != nil && !strings.EqualFold(name, defaultName) {
 				addPuTTYSession(&result, name, values, source)
 			}
 			inKey, values = false, nil
@@ -2301,7 +2320,7 @@ func finalShellGroupPath(folders map[string]finalShellFolder, id string) (string
 // tree above them are read; RDP, Telnet and tunnel records sit under other
 // store keys and are left alone. Xterminal encrypts passwords, private keys and
 // saved credentials with the repository password, so an import carries the
-// address, port, login, name, folder and command after login, never a secret.
+// address, port, login, name, folder, notes and command after login.
 const (
 	// xtermServerStoreSuffix ends the key of the local SSH connections, which
 	// Xterminal names after its local server database. The part before it
@@ -2315,13 +2334,14 @@ const (
 // Xterminal spells the login username, and a connection's saved password,
 // private key and credential stay encrypted and are not read.
 type xtermServer struct {
-	Title      string     `json:"title"`
-	Host       string     `json:"host"`
-	Port       lenientInt `json:"port"`
-	User       string     `json:"username"`
-	GroupID    string     `json:"groupId"`
-	AuthType   string     `json:"authType"`
-	PrivateKey string     `json:"privateKey"`
+	Title      string          `json:"title"`
+	Host       string          `json:"host"`
+	Port       lenientInt      `json:"port"`
+	User       string          `json:"username"`
+	GroupID    string          `json:"groupId"`
+	Note       json.RawMessage `json:"note"`
+	AuthType   string          `json:"authType"`
+	PrivateKey string          `json:"privateKey"`
 	// Xterminal's editor keeps the command it runs after login as a Bash
 	// script under connectionConfig.init; a one-line script is the same thing
 	// as a host's command after login.
@@ -2545,10 +2565,15 @@ func xtermServers(store *sql.DB, keys []string, groups map[string]map[string]xte
 			if server.AuthType == "privateKey" && server.PrivateKey != "" {
 				result.Keys++
 			}
+			// An unrecognized optional note must not discard the connection.
+			var note string
+			if len(server.Note) > 0 {
+				_ = json.Unmarshal(server.Note, &note)
+			}
 			result.add(Entry{
 				Name: server.Title, Group: group, Protocol: SSH, Host: server.Host,
 				Port: int(server.Port), User: server.User, Command: server.ConnectionConfig.Init.Bash,
-				Source: source,
+				Notes: note, Source: source,
 			})
 		}
 		if err := rows.Err(); err != nil {
@@ -2649,10 +2674,29 @@ type xpipeCategory struct {
 	ParentUUID string `json:"parentUuid"`
 }
 
-// xpipeSSHIdentity is the key part of an identity. A key stored inside an
-// encrypted wrapper has no readable type and is not counted.
+// localKeyPath is the path of a key file as a client saved it, with a leading
+// "~/" read as the user's home folder. It is false for one that can't be used.
+func localKeyPath(path string) (string, bool) {
+	path = strings.TrimSpace(path)
+	if path == "" || !validText(path) {
+		return "", false
+	}
+	if relative, ok := strings.CutPrefix(path, "~/"); ok {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", false
+		}
+		path = filepath.Join(home, relative)
+	}
+	return path, true
+}
+
+// xpipeSSHIdentity is the key part of an identity, File being the path of a
+// "file" one. A key stored inside an encrypted wrapper has no readable type and
+// is not counted.
 type xpipeSSHIdentity struct {
 	Type string `json:"type"`
+	File string `json:"file"`
 }
 
 // xpipeIdentityRef is an identity store's login name and key, both when it is
@@ -2743,8 +2787,16 @@ func ParseXPipe(path string) (Result, error) {
 				identity = xpipeIdentityRef{}
 			}
 		}
+		var settings *SSHSettings
 		if protocol == SSH && identity.SSHIdentity.Type == "file" {
-			result.Keys++
+			// "<DATA>" stands for a folder of the vault, whose key files XPipe
+			// may keep encrypted, so only a path outside it is a key to use.
+			key, ok := localKeyPath(identity.SSHIdentity.File)
+			if ok && !strings.Contains(key, "<DATA>") {
+				settings = &SSHSettings{IdentityFiles: []string{key}, KeepDefaultIdentities: true}
+			} else {
+				result.Keys++
+			}
 		}
 		group := ""
 		if record.entry.CategoryUUID != "" {
@@ -2755,7 +2807,7 @@ func ParseXPipe(path string) (Result, error) {
 		result.add(Entry{
 			Name: record.entry.Name, Group: group, Protocol: protocol,
 			Host: record.store.Host, Port: int(record.store.Port), User: identity.Username,
-			Source: filepath.Join("stores", record.dir),
+			SSHSettings: settings, Source: filepath.Join("stores", record.dir),
 		})
 	}
 	if shortened {

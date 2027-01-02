@@ -17,6 +17,7 @@ import (
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
+	"motty/internal/charset"
 	"motty/internal/sftpclient"
 )
 
@@ -146,8 +147,32 @@ type transferEntry struct {
 	// container marks a transfer that reads or writes a container's files, and
 	// containerName is the container's, so the row never reads as the host's own
 	// filesystem.
-	container     bool
-	containerName string
+	container              bool
+	containerName          string
+	filenameEncoding       string
+	sourceFilenameEncoding string
+}
+
+func (entry *transferEntry) displayRemotePath(raw string) string {
+	return charset.DecodeFilename(raw, entry.filenameEncoding)
+}
+
+func (entry *transferEntry) displaySourcePath(raw string) string {
+	switch entry.snapshot.Operation {
+	case sftpclient.OperationDownload:
+		return entry.displayRemotePath(raw)
+	case sftpclient.OperationRemoteCopy, sftpclient.OperationDirectCopy:
+		return charset.DecodeFilename(raw, entry.sourceFilenameEncoding)
+	default:
+		return raw
+	}
+}
+
+func (entry *transferEntry) displayDestinationPath(raw string) string {
+	if entry.snapshot.Operation == sftpclient.OperationDownload {
+		return raw
+	}
+	return entry.displayRemotePath(raw)
 }
 
 type transferKey struct {
@@ -191,21 +216,23 @@ type transferCenter struct {
 	// Child rows are virtual. firstFileRow is the list index after the expanded parent.
 	expandedFolder, firstFileRow, fileRows int
 
-	groups        [transferFilterCount]transferGroup
-	direction     transferDirection
-	search        ui.Field
-	query         string
-	details       transferDetails
-	listState     ui.ListState
-	listBox       ui.Box
-	body          transferBody
-	rowDecl       func(ui.ListRow)
-	bodyDraw      func(*ui.DrawContext)
-	listWidth     float32
-	anchor        gfx.Rect
-	anchorZone    toolbarDockZone
-	scrollSynced  float32
-	surface, list gfx.Rect
+	groups         [transferFilterCount]transferGroup
+	direction      transferDirection
+	search         ui.Field
+	query          string
+	details        transferDetails
+	listState      ui.ListState
+	listBox        ui.Box
+	body           transferBody
+	rowDecl        func(ui.ListRow)
+	bodyDraw       func(*ui.DrawContext)
+	listWidth      float32
+	directionWidth float32
+	actionsWidth   float32
+	anchor         gfx.Rect
+	anchorZone     toolbarDockZone
+	scrollSynced   float32
+	surface, list  gfx.Rect
 	// scroll is the offset the application asked the List for; scrollSynced is
 	// the offset the List reported after the last layout.
 	scroll float32
@@ -244,6 +271,7 @@ type transferCenter struct {
 type transferOverview struct {
 	title, amount, rate, percent string
 	fraction                     float32
+	paused                       bool
 }
 
 type transferGroup struct {
@@ -586,12 +614,15 @@ func (state *State) syncQueuedTransfersWithOrigin(view *sftpView, items map[tran
 				autoHostDir = view.autoDownloadHosts[snapshot.ID]
 				delete(view.autoDownloadHosts, snapshot.ID)
 			}
-			entry := transferEntry{download: items[key], id: state.nextTransferEntryID(), owner: view, host: view.transferHost, server: view.transferServer, address: view.transferAddress, originWindow: origin, autoHostDir: autoHostDir}
+			entry := transferEntry{download: items[key], id: state.nextTransferEntryID(), owner: view, host: view.transferHost, server: view.transferServer, address: view.transferAddress, originWindow: origin, autoHostDir: autoHostDir, filenameEncoding: view.filenameEncoding}
 			if view.container {
 				entry.container, entry.containerName = true, view.transferServer
 			}
 			if originCopy, ok := view.remoteCopies[snapshot.ID]; ok {
 				entry.sourceServer, entry.sourceAddress = originCopy.server, originCopy.address
+				if originCopy.source != nil {
+					entry.sourceFilenameEncoding = originCopy.source.filenameEncoding
+				}
 				if !entry.container && originCopy.source != nil && originCopy.source.container {
 					entry.container, entry.containerName = true, originCopy.source.transferServer
 				}
@@ -963,7 +994,7 @@ func (state *State) describeTransfer(entry *transferEntry) {
 		entry.title = fmt.Sprintf(state.messages.SFTPItemsFmt, len(snapshot.Archive.Sources))
 	}
 	if snapshot.Operation == sftpclient.OperationDownload || snapshot.Operation == sftpclient.OperationRemoteCopy || snapshot.Operation == sftpclient.OperationDirectCopy {
-		entry.title = path.Base(snapshot.Source)
+		entry.title = path.Base(entry.displaySourcePath(snapshot.Source))
 	}
 	mode := fs.FileMode(0)
 	if snapshot.Recursive || snapshot.Archive != nil {
@@ -1079,10 +1110,10 @@ func (state *State) describeTransferSummary() {
 	center.trimDownloadReports()
 	center.active, center.ended, center.failed, center.completed, center.canceled, center.interrupted = 0, 0, 0, 0, 0, 0
 	center.pending = 0
-	var rate, done, total, runningDone, runningTotal int64
+	var rate, done, total, runningDone, runningTotal, pausedDone, pausedTotal int64
 	var copyNames transferCopyNames
-	running := 0
-	knownSize := true
+	running, paused := 0, 0
+	knownSize, pausedKnown := true, true
 	for _, entry := range center.entries {
 		if entry.removed {
 			continue
@@ -1099,12 +1130,22 @@ func (state *State) describeTransferSummary() {
 		}
 		if transferActive(entry.snapshot) {
 			center.active++
-			if entry.snapshot.State == sftpclient.TransferRunning {
+			switch entry.snapshot.State {
+			case sftpclient.TransferRunning:
 				running++
 				rate += entry.snapshot.BytesPerSecond
 				runningDone += entry.snapshot.BytesDone
 				runningTotal += entry.snapshot.BytesTotal
 				knownSize = knownSize && entry.snapshot.BytesTotal > 0
+			case sftpclient.TransferPaused:
+				paused++
+				// Pause all also pauses queued tasks before they start.
+				// Only started tasks contribute to the paused progress.
+				if !entry.snapshot.StartedAt.IsZero() {
+					pausedDone += entry.snapshot.BytesDone
+					pausedTotal += entry.snapshot.BytesTotal
+					pausedKnown = pausedKnown && entry.snapshot.BytesTotal > 0
+				}
 			}
 			done += entry.snapshot.BytesDone
 			total += entry.snapshot.BytesTotal
@@ -1152,7 +1193,8 @@ func (state *State) describeTransferSummary() {
 	}
 	center.done, center.total = done, total
 	overview := transferOverview{title: m.Idle, percent: "—"}
-	if running > 0 {
+	switch {
+	case running > 0:
 		overview.title = fmt.Sprintf(m.RunningCountFmt, running)
 		overview.rate = fmt.Sprintf(state.messages.Tools.TransferSpeedFmt, formatBytes(rate))
 		totalText := "—"
@@ -1162,7 +1204,20 @@ func (state *State) describeTransferSummary() {
 			overview.percent = transferPercent(overview.fraction)
 		}
 		overview.amount = fmt.Sprintf(m.ProgressFmt, formatBytes(runningDone), totalText)
-	} else if center.active > 0 {
+	case paused > 0 && paused == center.active:
+		// Every active task is paused: keep the progress on show, mark it in
+		// the warning color and say so where the speed would be.
+		overview.paused = true
+		overview.title = fmt.Sprintf(m.PausedCountFmt, paused)
+		overview.rate = m.PausedNow
+		totalText := "—"
+		if pausedKnown && pausedTotal > 0 {
+			totalText = formatBytes(pausedTotal)
+			overview.fraction = min(0.99, max(0, float32(pausedDone)/float32(pausedTotal)))
+			overview.percent = transferPercent(overview.fraction)
+		}
+		overview.amount = fmt.Sprintf(m.ProgressFmt, formatBytes(pausedDone), totalText)
+	case center.active > 0:
 		overview.title = fmt.Sprintf(m.WaitingCountFmt, center.active)
 	}
 	center.overview = overview

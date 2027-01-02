@@ -973,13 +973,20 @@ func (w *sftpWindow) declareTransferDockRow(row ui.ListRow, cols dockColumns, ef
 	snapshot := entry.snapshot
 	rowHit := hitSFTPTransferDockRow.At(entry.id)
 	selected := effectiveSelectedID == entry.id
-	hovered := ui.Canvas().Hovered() == rowHit
+	hovered := ui.Canvas().Hovered()
+	// A disabled control is not a hover target. Without this the pointer over
+	// the disabled Show in folder button falls through to the row and opens its
+	// details preview while the file manager is still starting.
+	if disabled := ui.Canvas().HoveredDisabled(); !disabled.IsZero() {
+		hovered = disabled
+	}
+	rowHovered := hovered == rowHit
 	details := &dock.details
 
 	bg := gfx.Color{}
 	if selected || details.pinned == entry.id {
 		bg = withAlpha(state.transferBlue(), 0.15)
-	} else if hovered || details.showing == entry.id {
+	} else if rowHovered || details.showing == entry.id {
 		bg = withAlpha(state.transferBlue(), 0.09)
 	}
 
@@ -993,7 +1000,7 @@ func (w *sftpWindow) declareTransferDockRow(row ui.ListRow, cols dockColumns, ef
 		HitWith(rowHit, rowAccessibleName, gfx.HitOptions{Role: gfx.RoleButton, Selected: selected, Description: m.Details})
 
 	detailRef := transferDetailRow{entry: row.Index, id: entry.id}
-	if hovered {
+	if rowHovered {
 		details.hover, details.hoverBox = detailRef, rowBox
 	}
 	if entry.id == details.pinned || (details.pinned == 0 && entry.id == details.showing) {
@@ -1150,7 +1157,7 @@ func (w *sftpWindow) dockEntryShortRoute(entry *transferEntry) string {
 	host := state.transferRowHost(entry)
 	switch entry.snapshot.Operation {
 	case sftpclient.OperationUpload:
-		dir := path.Dir(entry.snapshot.Destination)
+		dir := entry.displayDestinationPath(path.Dir(entry.snapshot.Destination))
 		if host != "" && dir != "" && dir != "." {
 			return fmt.Sprintf("%s → %s:%s", m.DockLocal, host, dir)
 		}
@@ -1171,7 +1178,7 @@ func (w *sftpWindow) dockEntryShortRoute(entry *transferEntry) string {
 		if host != "" {
 			return host
 		}
-		return fmt.Sprintf("%s → %s", path.Dir(entry.snapshot.Source), path.Dir(entry.snapshot.Destination))
+		return fmt.Sprintf("%s → %s", entry.displaySourcePath(path.Dir(entry.snapshot.Source)), entry.displayDestinationPath(path.Dir(entry.snapshot.Destination)))
 	}
 }
 
@@ -1181,21 +1188,25 @@ func (w *sftpWindow) dockEntryDetailRoute(entry *transferEntry) string {
 	host := state.transferRowHost(entry)
 	switch entry.snapshot.Operation {
 	case sftpclient.OperationUpload:
+		dest := entry.displayDestinationPath(entry.snapshot.Destination)
 		if host != "" {
-			return fmt.Sprintf("%s · %s → %s:%s", m.DockLocal, entry.snapshot.Source, host, entry.snapshot.Destination)
+			return fmt.Sprintf("%s · %s → %s:%s", m.DockLocal, entry.snapshot.Source, host, dest)
 		}
-		return fmt.Sprintf("%s → %s", entry.snapshot.Source, entry.snapshot.Destination)
+		return fmt.Sprintf("%s → %s", entry.snapshot.Source, dest)
 	case sftpclient.OperationDownload:
+		source := entry.displaySourcePath(entry.snapshot.Source)
 		localDest := state.maskAutoHostPath(entry.snapshot.Destination, entry.autoHostDir)
 		if host != "" {
-			return fmt.Sprintf("%s:%s → %s · %s", host, entry.snapshot.Source, m.DockLocal, localDest)
+			return fmt.Sprintf("%s:%s → %s · %s", host, source, m.DockLocal, localDest)
 		}
-		return fmt.Sprintf("%s → %s", entry.snapshot.Source, localDest)
+		return fmt.Sprintf("%s → %s", source, localDest)
 	default:
+		source := entry.displaySourcePath(entry.snapshot.Source)
+		dest := entry.displayDestinationPath(entry.snapshot.Destination)
 		if host != "" {
-			return fmt.Sprintf("%s · %s → %s", host, entry.snapshot.Source, entry.snapshot.Destination)
+			return fmt.Sprintf("%s · %s → %s", host, source, dest)
 		}
-		return fmt.Sprintf("%s → %s", entry.snapshot.Source, entry.snapshot.Destination)
+		return fmt.Sprintf("%s → %s", source, dest)
 	}
 }
 

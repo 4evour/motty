@@ -220,6 +220,38 @@ func TestFoldRangesYAML(t *testing.T) {
 	}
 }
 
+func TestFoldRangesYAMLStopAtDocumentSeparator(t *testing.T) {
+	src := strings.Join([]string{
+		"kind: Service",    // 0
+		"spec:",            // 1
+		"  ports:",         // 2
+		"  - port: 80",     // 3
+		"---",              // 4
+		"kind: Deployment", // 5
+		"items:",           // 6
+		"- a",              // 7
+		"-",                // 8
+		"  b: 1",           // 9
+		"--- # last",       // 10
+		"end: true",        // 11
+	}, "\n")
+	want := []FoldRange{
+		{Header: 1, LastLine: 3},
+		{Header: 2, LastLine: 3},
+		{Header: 6, LastLine: 9},
+		{Header: 8, LastLine: 9},
+	}
+	if got := FoldRanges(KindYAML, src); !reflect.DeepEqual(got, want) {
+		t.Fatalf("FoldRanges(YAML documents) = %+v, want %+v", got, want)
+	}
+	// A separator isn't a header either, whatever starts below it.
+	for _, src := range []string{"---\n- a\n- b", "---\n  - a", "--- # first\n- a", "a: 1\n...\n---\n- item"} {
+		if got := FoldRanges(KindYAML, src); len(got) != 0 {
+			t.Errorf("FoldRanges(%q) = %+v, want none", src, got)
+		}
+	}
+}
+
 func TestFoldRangesTOMLNestedDottedHeadersAndMultiline(t *testing.T) {
 	src := strings.Join([]string{
 		"[server]",         // 0
@@ -264,6 +296,55 @@ func TestFormatYAMLNeverChangesTheDecodedValue(t *testing.T) {
 
 // Blanks at the end of the line that opens a multi-line string are part of the
 // string, so they must survive while the rest of that line is formatted.
+func TestFormatYAMLKeepsBlanksInsideBlockScalars(t *testing.T) {
+	input := strings.Join([]string{
+		"data:",
+		"    Makefile: |",
+		"        build:",
+		"        \tgo build ./...",
+		"            ",
+		"        \t\tmore",
+		"    run: |",
+		"          first  ",
+		"          \tsecond",
+		"    limit: .nan",
+		"",
+	}, "\n")
+	want := strings.Join([]string{
+		"data:",
+		"  Makefile: |",
+		"    build:",
+		"    \tgo build ./...",
+		"        ",
+		"    \t\tmore",
+		"  run: |",
+		"    first  ",
+		"    \tsecond",
+		"  limit: .nan",
+		"",
+	}, "\n")
+	got, err := Format(KindYAML, input, 2)
+	if err != nil {
+		t.Fatalf("Format(YAML) error = %v", err)
+	}
+	if got != want {
+		t.Fatalf("Format(YAML) =\n%q\nwant\n%q", got, want)
+	}
+	if again, err := Format(KindYAML, got, 2); err != nil || again != got {
+		t.Fatalf("Format(YAML) not idempotent: %q, err=%v", again, err)
+	}
+	// Blank lines alone hold no text, so nothing is kept of them.
+	for src, want := range map[string]string{
+		"a: |\n        \nb: 1\n":     "a: |\n\nb: 1\n",
+		"a: |+\n    \n  \n":          "a: |+\n\n\n",
+		"a:\n  - |\n      \n  - b\n": "a:\n  - |\n\n  - b\n",
+	} {
+		if got, err := Format(KindYAML, src, 2); err != nil || got != want {
+			t.Errorf("Format(%q) = %q, %v, want %q", src, got, err, want)
+		}
+	}
+}
+
 func TestFormatTOMLNeverChangesTheDecodedValue(t *testing.T) {
 	src := strings.Join([]string{
 		`text="""one  `,
@@ -303,6 +384,53 @@ func TestFormatTOMLNeverChangesTheDecodedValue(t *testing.T) {
 	}
 	if sameTOMLValues(src, strings.Replace(src, "one  \n", "one\n", 1)) {
 		t.Fatal("a string without its trailing blanks counts as the same value")
+	}
+}
+
+// A tag or an anchor can stand between the key and "|". Without them the body was
+// taken for YAML, and a script with indented lines left the whole file as it was.
+func TestFormatYAMLBlockScalarAfterTagOrAnchor(t *testing.T) {
+	src := strings.Join([]string{
+		"UserData: !Sub |",
+		"      if true; then",
+		"          echo ${AWS::Region}",
+		"      fi",
+		"",
+		"      # not a comment",
+		"scripts:",
+		"    - &build |",
+		"            make",
+		"              indented",
+		"    - run: !!str &test >-",
+		"            make test",
+		"      env: !Ref Env",
+		"",
+	}, "\n")
+	want := strings.Join([]string{
+		"UserData: !Sub |",
+		"  if true; then",
+		"      echo ${AWS::Region}",
+		"  fi",
+		"",
+		"  # not a comment",
+		"scripts:",
+		"  - &build |",
+		"    make",
+		"      indented",
+		"  - run: !!str &test >-",
+		"      make test",
+		"    env: !Ref Env",
+		"",
+	}, "\n")
+	got, err := Format(KindYAML, src, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("Format(YAML) =\n%s\nwant\n%s", got, want)
+	}
+	if !sameYAMLValues(src, got) {
+		t.Fatalf("formatting changed the decoded value:\n%s", got)
 	}
 }
 
@@ -384,5 +512,57 @@ func TestFoldRangesTOMLArrayClosedAfterMultilineString(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("FoldRanges(TOML) with %s = %+v, want %+v", quote, got, want)
 		}
+	}
+}
+
+func TestFormatYAMLKeepsExplicitBlockIndentation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "scalar under NaN key",
+			src:  "parent:\n      .nan: |1\n       abc\n      sibling: 1\n",
+			want: "parent:\n  .nan: |1\n   abc\n  sibling: 1\n",
+		},
+		{
+			name: "first mapping key in sequence item",
+			src:  "jobs:\n    - run: |+3\n         build:\n         \tmake\n      name: build\n",
+			want: "jobs:\n  - run: |+3\n       build:\n       \tmake\n    name: build\n",
+		},
+		{
+			name: "plain sequence item",
+			src:  "jobs:\n    - >1-\n     first\n     second\n",
+			want: "jobs:\n  - >1-\n   first\n   second\n",
+		},
+		{
+			name: "non-breaking space is scalar content",
+			src:  "parent:\n    script: |\n      \u00a0\n        extra indent\n",
+			want: "parent:\n  script: |\n    \u00a0\n      extra indent\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Format(KindYAML, tc.src, 2)
+			if err != nil || got != tc.want {
+				t.Fatalf("Format() = %q, %v, want %q", got, err, tc.want)
+			}
+			again, err := Format(KindYAML, got, 2)
+			if err != nil || again != got {
+				t.Fatalf("second Format() = %q, %v, want %q", again, err, got)
+			}
+		})
+	}
+}
+
+func TestSameYAMLValuesPreservesNaNMappingValues(t *testing.T) {
+	original := "parent:\n      .nan: |1\n       abc\n      sibling: .nan\n"
+	same := "parent:\n  .nan: |1\n   abc\n  sibling: .nan\n"
+	changed := "parent:\n  .nan: |1\n    abc\n  sibling: .nan\n"
+	if !sameYAMLValues(original, same) {
+		t.Fatal("indentation-only changes should preserve NaN keys and values")
+	}
+	if sameYAMLValues(original, changed) {
+		t.Fatal("changed scalar under a NaN key passed the equivalence check")
 	}
 }

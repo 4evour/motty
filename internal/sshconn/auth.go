@@ -147,14 +147,22 @@ var errAgentWithoutKeys = errors.New("the ssh-agent holds no keys")
 func identityFiles(authentication Authentication) []string {
 	paths := authentication.IdentityFiles
 	if paths == nil {
-		home, err := os.UserHomeDir()
-		if err == nil {
-			for _, name := range defaultIdentities {
-				paths = append(paths, filepath.Join(home, ".ssh", name))
-			}
-		}
+		paths = DefaultIdentityFiles()
 	}
 	return append(append([]string(nil), paths...), authentication.AdditionalIdentityFiles...)
+}
+
+// DefaultIdentityFiles returns the conventional local OpenSSH key paths.
+func DefaultIdentityFiles() []string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	paths := make([]string, 0, len(defaultIdentities))
+	for _, name := range defaultIdentities {
+		paths = append(paths, filepath.Join(home, ".ssh", name))
+	}
+	return paths
 }
 
 // hasSecurityKeyIdentity reports whether one of the endpoint's identities is a
@@ -773,18 +781,14 @@ func (conn *Conn) loadIdentities(authentication Authentication, agents []ssh.Sig
 		if !securityKey || conn.config.SecurityKeyAgent == nil {
 			for index, signer := range agents {
 				if public != nil && bytes.Equal(public.Marshal(), signer.PublicKey().Marshal()) {
-					if usedAgents[index] || usedKeys[string(public.Marshal())] {
-						matched = true
-						continue
-					}
 					certified, certErr := conn.certifiedSigner(path, signer)
 					if certErr != nil {
 						skipped = append(skipped, certErr.Error())
-					} else if !usedAgents[index] {
+					} else if key := string(certified.PublicKey().Marshal()); !usedKeys[key] {
 						preferred = append(preferred, certified)
+						usedKeys[key] = true
 					}
 					usedAgents[index], matched = true, true
-					usedKeys[string(public.Marshal())] = true
 				}
 			}
 		}

@@ -157,7 +157,9 @@ func (state *State) activeTerminalTools(session *Session, toolList *[maxBarTools
 		}
 		tools = append(tools, barTool{id: hitForwardMenu, icon: iconPortForwards, hint: state.messages.ForwardTitle, style: style})
 	}
-	tools = append(tools, barTool{id: hitConnExport, icon: iconFileDown, hint: state.messages.ConnExportLog, style: iconButtonQuiet})
+	if !session.isADBLogcatHost() {
+		tools = append(tools, barTool{id: hitConnExport, icon: iconFileDown, hint: state.messages.ConnExportLog, style: iconButtonQuiet})
+	}
 	tools = append(tools, barTool{id: hitTerminalRecordingExport, icon: iconFilm, hint: state.messages.RecordingExport, disabled: len(session.term.recording.events) == 0, style: iconButtonQuiet})
 	recordIcon, recordHint, recordStyle := uint8(iconRecord), state.messages.TipRecordStart, iconButtonQuiet
 	if session.term.recording.active {
@@ -653,7 +655,7 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 		!cursorTrailEnabled
 	if throttleEligible && !sensitive && suggesting {
 		ghostChecked = true
-		ghostRest, hasGhost = state.commandGhost(session)
+		ghostRest, hasGhost = state.commandGhost(session, cursor.Visible)
 		throttleEligible = !hasGhost
 	}
 	if remaining, hold := t.renderThrottle.shouldHold(state.now(), throttleKey, throttleEligible); hold {
@@ -723,10 +725,13 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 	}
 	lastGutterRow := min(cursor.Y, sourceRows-1)
 	t.layoutUnwrapped(cols, rows, cursor)
+	// Both paint passes use the same presented grid, including a held
+	// synchronized update. Do not query live terminal modes for each cell row.
+	unwrapped, altScreen := t.unwrapActive(), t.presentedAltScreen()
 	count := rows
 	grid := geometry
 	baseLine := t.screen.ViewLine(0)
-	if t.unwrapActive() {
+	if unwrapped {
 		count = len(t.unwrapped.fragments)
 		clip := grid.area
 		clip.X, clip.Width = grid.left, float32(cols)*cellWidth
@@ -737,7 +742,7 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 		f := t.fragment(i)
 		row := f.source
 		geometry := t.fragmentGeometry(grid, f, cellWidth, cellHeight)
-		if t.unwrapActive() && (f.x >= t.unwrapped.offset+cols || f.x+f.width <= t.unwrapped.offset) {
+		if unwrapped && (f.x >= t.unwrapped.offset+cols || f.x+f.width <= t.unwrapped.offset) {
 			continue
 		}
 		column := -1
@@ -795,7 +800,7 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 	if t.sync == nil {
 		state.paintTerminalImages(canvas, t, geometry, true, t.rowIDs)
 	}
-	if t.unwrapActive() {
+	if unwrapped {
 		canvas.Unclip()
 	}
 	if gutterShown {
@@ -811,7 +816,7 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 		f := t.fragment(i)
 		row := f.source
 		geometry := t.fragmentGeometry(grid, f, cellWidth, cellHeight)
-		if t.unwrapActive() && (f.x >= t.unwrapped.offset+cols || f.x+f.width <= t.unwrapped.offset) && !(gutterShown && f.x == 0) {
+		if unwrapped && (f.x >= t.unwrapped.offset+cols || f.x+f.width <= t.unwrapped.offset) && !(gutterShown && f.x == 0) {
 			continue
 		}
 		line := t.presentedRow(row)
@@ -832,22 +837,24 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 		if gutterShown && row <= lastGutterRow && f.x == 0 {
 			state.paintGutter(canvas, entry, t, grid, row, y, gutterNumberStyle, gutterTimeStyle)
 		}
-		if t.unwrapActive() {
+		if unwrapped {
 			canvas.Clip(gfx.Rect{X: grid.left, Y: y, Width: float32(cols) * cellWidth, Height: cellHeight})
 		}
 		if highlighting {
 			if logical, ok := t.screen.LogicalAt(t.presentedLineNumber(row)); ok && logical == t.historyHighlightLogical {
 				widthCells := cols
-				if t.unwrapActive() {
+				if unwrapped {
 					widthCells = f.width
 				}
 				canvas.Fill(gfx.Rect{X: geometry.left, Y: y, Width: float32(widthCells) * cellWidth, Height: cellHeight}, highlightColor)
 			}
 		}
-		if selected := t.selectedRowBounds(geometry, row, cols, cellWidth, cellHeight); selected.Width > 0 {
-			canvas.Fill(selected, terminalSelectionColor(pal))
+		if t.selection.selected {
+			if selected := t.selectedRowBounds(geometry, line, row, cols, cellWidth, cellHeight); selected.Width > 0 {
+				canvas.Fill(selected, terminalSelectionColor(pal))
+			}
 		}
-		if !t.presentedAltScreen() && row <= cursor.Y {
+		if !altScreen && row <= cursor.Y {
 			if _, ok := t.aiRows[line.ID]; ok {
 				state.paintAIMarking(canvas, geometry, y, cellHeight)
 			}
@@ -872,8 +879,8 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 				}
 			}
 			canvas.LabelRunsWithIdentity(identity, entry.text, gfx.Rect{X: geometry.left, Y: y, Width: rowWidth, Height: cellHeight}, style, cellWidth, runs)
-			if pal.customSelection {
-				if from, to, selected := t.selection.span(t.presentedLineNumber(row), t.presentedRow(row), cols); selected {
+			if pal.customSelection && t.selection.selected {
+				if from, to, selected := t.selection.span(t.presentedLineNumber(row), line, cols); selected {
 					paintThemeSelectionText(canvas, entry, gfx.Rect{X: geometry.left, Y: y, Width: rowWidth, Height: cellHeight}, style, cellWidth, from, to, pal.selectionText)
 				}
 			}
@@ -881,7 +888,7 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 		if t.sync == nil {
 			state.paintTerminalLink(canvas, t, geometry, row)
 		}
-		if t.unwrapActive() {
+		if unwrapped {
 			canvas.Unclip()
 		}
 	}
@@ -893,7 +900,7 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 		state.paintTerminalImages(canvas, t, geometry, false, t.rowIDs)
 	}
 	t.cache.end(rows)
-	if t.unwrapActive() {
+	if unwrapped {
 		geometry = t.caretGeometry(grid, cursor.Y, cellWidth, cellHeight)
 		canvas.Clip(gfx.Rect{X: grid.left, Y: grid.area.Y, Width: float32(cols) * cellWidth, Height: grid.area.Height})
 	}
@@ -935,7 +942,7 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 	// need the terminal itself focused.
 	if !sensitive && suggesting && !composing && !predicting && t.sync == nil {
 		if !ghostChecked {
-			ghostRest, hasGhost = state.commandGhost(session)
+			ghostRest, hasGhost = state.commandGhost(session, cursor.Visible)
 		}
 		if hasGhost {
 			if used, limit, painted := state.paintGhost(canvas, t, geometry, cursor, ghostRest, block); painted {
@@ -943,7 +950,7 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 			}
 		}
 	}
-	if t.unwrapActive() {
+	if unwrapped {
 		canvas.Unclip()
 		geometry = grid
 	}

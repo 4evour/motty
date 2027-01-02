@@ -26,6 +26,7 @@ import (
 	"motty/internal/sftpclient"
 	"motty/internal/sshconn"
 	"motty/internal/sshfiles"
+	"motty/internal/tailscale"
 	"motty/internal/update"
 	"motty/internal/vault"
 	layoutcore "motty/internal/workspace"
@@ -255,8 +256,6 @@ type Options struct {
 	// maximize and close buttons itself (Windows and Linux), so the user may
 	// choose their look. macOS draws its own traffic lights.
 	WindowControls bool
-	// D3D11Renderer reports whether the host uses Viva's Windows renderer.
-	D3D11Renderer bool
 	// DevelopmentSource offers a one-way import into an unused development
 	// profile. Nil disables discovery, including for explicit test profiles.
 	DevelopmentSource *DevelopmentSource
@@ -327,6 +326,9 @@ type Options struct {
 	ADBConn func(Host, func()) Connection
 	// LaunchADBMirror opens scrcpy for a device. Nil uses the installed scrcpy.
 	LaunchADBMirror func(string) error
+	// TailscalePeers lists the other devices on the local Tailscale network.
+	// Nil runs the installed tailscale command.
+	TailscalePeers func(context.Context) ([]tailscale.Peer, error)
 	// Log holds the program's recent log lines, for the diagnostics report. Nil
 	// leaves the report without any.
 	Log *diag.Log
@@ -362,6 +364,10 @@ type Options struct {
 	// Raise brings this window to the front, for a request from outside (a link,
 	// or a second launch). Nil leaves the window where it is.
 	Raise func()
+	// RequestAttention asks the desktop to mark this window while it is in the
+	// background: the taskbar button flashes on Windows, the Dock tile bounces
+	// on macOS. Nil asks for nothing.
+	RequestAttention func() error
 	// StartAtLogin reads and changes starting the program at login. Nil hides
 	// the setting.
 	StartAtLogin *LoginStart
@@ -657,6 +663,9 @@ func (options Options) withDefaults() Options {
 		client := adb.Client{}
 		options.LaunchADBMirror = client.Launch
 	}
+	if options.TailscalePeers == nil {
+		options.TailscalePeers = tailscale.Discover
+	}
 	if options.SaveFile == nil {
 		options.SaveFile = app.SaveFile
 	}
@@ -858,6 +867,7 @@ const (
 	modalSnippetVariables
 	modalImportSessions
 	modalImportAgent
+	modalTailscale
 	modalFontPicker
 	modalOutboundProxy
 	modalForm
@@ -902,6 +912,7 @@ const (
 	modalCopyCredentialConfirm
 	modalSSHUsername
 	modalX11Access
+	modalDesktopSecurity
 )
 
 // tone colors a session's headline.
@@ -1035,6 +1046,19 @@ func (state *State) startConnectionWithSize(session *Session, host Host, automat
 	session.role = sshconn.EndpointTarget
 	session.jumpPath = ""
 	session.desktopTunnel = false
+	pendingRelayTarget := session.reuseRoute.pendingRelayTarget
+	if pendingRelayTarget == "" && host.tunneled() {
+		if _, routed := state.proxyRouteForTarget(host.ID); !routed {
+			_, _, pendingRelayTarget = state.hostCatalog.resolveProxyChain(state.gatewayFor(host), true, nil)
+		}
+	}
+	if pendingRelayTarget != "" {
+		session.conn = nil
+		session.dialedTarget = session.endpoint
+		state.finishStartingConnection(session, automatic)
+		state.apply(session, sshconn.Status{Phase: sshconn.PhaseFailed, Endpoint: session.endpoint, Err: state.relayApprovalError(pendingRelayTarget)})
+		return
+	}
 	if host.isLocal() {
 		// A shell on this machine: nothing to dial, so it is connected at once.
 		if state.preparingInitialLocal {
@@ -1539,6 +1563,7 @@ func (state *State) Wake() {
 		state.pump(session)
 		state.checkPendingExec(session.term)
 		state.pumpCompletionPath(session)
+		state.pumpCompletionChain(session)
 		state.advanceInjection(session, findNow)
 		state.advancePasteQueue(session, findNow)
 		state.runLoginCommand(session)
@@ -2076,6 +2101,8 @@ func (state *State) tellFailure(session *Session, status sshconn.Status) {
 			t.say("", state.vncKeyDescription(status.HostKey))
 		} else if status.HostKey.Type == spiceCertificateType {
 			t.say("", state.spiceCertificateDescription(status.HostKey))
+		} else if status.HostKey.Type == vncCertificateType {
+			t.say("", state.vncCertificateDescription(status.HostKey))
 		} else {
 			t.say("", fmt.Sprintf(m.ConnChangedBodyFmt, status.HostKey.Address))
 		}
@@ -2085,7 +2112,7 @@ func (state *State) tellFailure(session *Session, status sshconn.Status) {
 		}
 		t.say("", fmt.Sprintf(m.ConnChangedPresented, status.HostKey.Fingerprint))
 		t.say("", "")
-		if status.HostKey.Type == vncServerKeyType || status.HostKey.Type == rdpCertificateType || status.HostKey.Type == spiceCertificateType {
+		if vncIdentityKind(status.HostKey.Type) || status.HostKey.Type == rdpCertificateType || status.HostKey.Type == spiceCertificateType {
 			t.say(sgrMuted, m.HostKeyForgetHint)
 		} else {
 			t.say(sgrMuted, fmt.Sprintf(m.ConnChangedHintFmt, status.HostKey.File))
@@ -2112,6 +2139,8 @@ func (state *State) tellFailure(session *Session, status sshconn.Status) {
 			if hint != "" {
 				t.say(sgrMuted, hint)
 			}
+		} else if description := state.vncFailureDescription(status.Err); description != "" {
+			state.sayEndSummary(session, sgrFail, fmt.Sprintf(m.ConnFailedFmt, description))
 		} else {
 			state.sayEndSummary(session, sgrFail, fmt.Sprintf(m.ConnFailedFmt, status.Err))
 		}
@@ -2229,6 +2258,8 @@ func (state *State) showNextPrompt() {
 				state.hostKeyDescription = state.spiceCertificateDescription(session.hostKey)
 			} else if session.hostKey.Type == vncServerKeyType {
 				state.hostKeyDescription = state.vncKeyDescription(session.hostKey)
+			} else if session.hostKey.Type == vncCertificateType {
+				state.hostKeyDescription = state.vncCertificateDescription(session.hostKey)
 			} else if session.hostKey.Changed {
 				state.hostKeyDescription = fmt.Sprintf(state.messages.HostKeyChangedDescriptionFmt, session.hostKey.Address)
 			}
@@ -2311,6 +2342,10 @@ func (state *State) closeModal() {
 		(state.modal == modalProxyProfile || state.modal == modalForm || state.modal == modalDeleteRule)
 	returnToHost := state.modal == modalCredential && state.credentialReturn != modalNone
 	returnToHostFromVault := state.modal == modalVaultForget && state.secrets.forgetReturn != modalNone
+	returnToHostFromTailscale := state.modal == modalTailscale && state.tailscale.forHost
+	if state.modal == modalTailscale {
+		state.cancelTailscaleScan()
+	}
 	if state.modal == modalRuleManager {
 		state.ruleManager = ruleManagerUI{}
 	}
@@ -2421,6 +2456,9 @@ func (state *State) closeModal() {
 	if returnToHostFromVault {
 		state.modal = state.secrets.forgetReturn
 		state.secrets.forgetReturn = modalNone
+	}
+	if returnToHostFromTailscale {
+		state.modal = modalNewHost
 	}
 	state.modalSession = 0
 	state.reveal.reset()

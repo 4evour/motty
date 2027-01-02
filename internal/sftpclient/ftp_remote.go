@@ -9,6 +9,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"motty/internal/charset"
@@ -593,14 +594,10 @@ func mapFTPError(err error) error {
 	if ftpclient.IsPermissionError(err) {
 		return fmt.Errorf("%w: %s", os.ErrPermission, err)
 	}
-	text := strings.ToLower(err.Error())
-	switch {
-	case strings.Contains(text, "no such file"), strings.Contains(text, "not found"),
-		strings.Contains(text, "cannot find"), strings.Contains(text, "nothing to"),
-		strings.Contains(text, "can't check for file existence"),
-		strings.Contains(text, "cannot check for file existence"):
+	if ftpclient.IsNotFoundError(err) {
 		return fmt.Errorf("%w: %s", os.ErrNotExist, err)
-	case strings.Contains(text, "exists"), strings.Contains(text, "already"):
+	}
+	if ftpclient.IsExistError(err) {
 		return fmt.Errorf("%w: %s", os.ErrExist, err)
 	}
 	return err
@@ -613,7 +610,15 @@ func alreadyExistsFTP(err error) bool {
 // brokenFTP reports a control connection the server has already closed, which is
 // ordinary in FTP: an idle session is ended at the server's pleasure.
 func brokenFTP(err error) bool {
-	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		strings.Contains(err.Error(), "connection reset") || strings.Contains(err.Error(), "broken pipe") ||
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	for _, target := range platformConnectionDropped {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return strings.Contains(err.Error(), "connection reset") || strings.Contains(err.Error(), "broken pipe") ||
 		strings.Contains(err.Error(), "connection was aborted")
 }

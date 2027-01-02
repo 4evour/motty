@@ -707,6 +707,9 @@ func (state *State) clickTerminalTools(id gfx.ID) bool {
 		state.terminalCursorProgram = !state.terminalCursorProgram
 		state.applyTerminalCursorStyle()
 		state.save()
+	case id == hitSettingsBackspaceSelection:
+		state.terminalBackspaceSelection = !state.terminalBackspaceSelection
+		state.save()
 	case id == hitSettingsCopyOnSelect:
 		state.terminalCopyOnSelect = !state.terminalCopyOnSelect
 		state.save()
@@ -800,6 +803,8 @@ func (state *State) clickTerminalTools(id gfx.ID) bool {
 		state.modal = modalImportSessions
 	case id == hitImportAgent:
 		state.modal = modalImportAgent
+	case id == hitImportTailscale:
+		state.openTailscaleImport()
 	case id == hitSettingsProxyProfilesManage:
 		state.openSettingsManage(settingsManageProxyProfiles)
 	case id == hitSettingsHostTagsManage:

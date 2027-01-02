@@ -392,7 +392,8 @@ func (state *State) sftpPathDropSession(target gfx.ID) (*Session, bool) {
 // path belongs to this computer's shell, a remote file's path to the server's.
 // A path typed into the other side would name something that is not there.
 func sftpPathDropAllowed(local bool, session *Session) bool {
-	return session != nil && session.term != nil && session.term.shell != nil && local == session.isLocal()
+	return session != nil && session.term != nil && session.term.shell != nil &&
+		local == (session.isLocal() && (session.containerCommand == "" || session.commandSeesHostFiles))
 }
 
 // insertSFTPPaths types the entries' absolute paths into the terminal, quoted
@@ -425,7 +426,7 @@ func (session *Session) sendTerminalPaths(local bool, paths []string) bool {
 	}
 	var text string
 	if local {
-		text = quotedPaths(paths, session.wslDistro())
+		text = quotedPaths(paths, session.wslDistro(), session.term.shellKind())
 	} else {
 		quoted := make([]string, len(paths))
 		for index, p := range paths {

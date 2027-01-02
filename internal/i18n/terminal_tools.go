@@ -370,6 +370,8 @@ type ToolsMessages struct {
 	CursorShapeUnderline            string
 	CursorProgramRow                string
 	ScrollbarLabel                  string
+	BackspaceSelectionRow           string
+	BackspaceSelectionDescription   string
 	CopyOnSelectRow                 string
 	WordSeparatorsRow               string
 	WordSeparatorsPlaceholder       string
@@ -516,6 +518,27 @@ type ToolsMessages struct {
 
 	// Importing sessions from other clients.
 	ImportSessions string
+	// Importing and picking the other devices of the local Tailscale network.
+	ImportTailscale          string
+	TailscalePick            string
+	TailscaleLoading         string
+	TailscaleNotFound        string
+	TailscaleNotConnected    string
+	TailscaleDiscoveryFailed string
+	TailscaleNoPeers         string
+	TailscaleSearch          string
+	TailscaleSearchEmpty     string
+	TailscaleAddressIP       string
+	TailscaleAddressMagicDNS string
+	TailscaleOnline          string
+	TailscaleOffline         string
+	TailscaleAdded           string
+	TailscaleSelectedFmt     string
+	TailscaleSelectAll       string
+	TailscaleClearSelection  string
+	TailscaleRefresh         string
+	TailscaleImportAction    string
+	TailscaleImportedFmt     string
 	// Importing hosts through an AI agent: the menu row and dialog title, the
 	// one explanation, the three actions and the two ways the clipboard can fail.
 	ImportAgent                  string
@@ -666,6 +689,7 @@ type ToolsMessages struct {
 	FieldBackspace         string
 	FieldDeleteKey         string
 	DeleteSequenceVT220    string
+	FieldReceiveNewline    string
 	FieldEnterKey          string
 	DeleteSequenceDEL      string
 	DeleteSequenceCtrlH    string
@@ -1070,6 +1094,7 @@ type ToolsMessages struct {
 	BackupSaveTitle                      string
 	BackupSavedFmt                       string
 	BackupFailedFmt                      string
+	BackupPartialRestoreFmt              string
 	BackupRestoreTitle                   string
 	BackupRestoreDescription             string
 	BackupRestoreConfirm                 string
@@ -1113,6 +1138,7 @@ type ToolsMessages struct {
 	SyncRestoreWarning                   string
 	SyncRestoreConfirm                   string
 	SyncRestoreChanged                   string
+	SyncErrAccountChanged                string
 	SyncRestoreVersion                   string
 	SyncRestoreLatest                    string
 	SyncRestoreVersionUnknown            string
@@ -1121,6 +1147,8 @@ type ToolsMessages struct {
 	SyncErrVersionsUnavailable           string
 	SyncAuto                             string
 	SyncAutoDescription                  string
+	SyncKeep                             string
+	SyncKeepDescription                  string
 	SyncRunFailedFmt                     string
 	SyncWorking                          string
 	SyncDone                             string
@@ -1146,6 +1174,8 @@ type ToolsMessages struct {
 	SyncScopeHosts                       string
 	SyncScopeHostsDescription            string
 	SyncScopeSettings                    string
+	SyncScopeOutboundProxy               string
+	SyncScopeOutboundProxyDescription    string
 	SyncScopeNotes                       string
 	SyncScopeNotesDescription            string
 	SyncScopeSnippets                    string
@@ -1239,6 +1269,7 @@ type ToolsMessages struct {
 	RemoteTabCompose                     string
 	RemoteDockerContext                  string
 	RemoteDockerContextFmt               string
+	RemoteContainerRuntime               string
 	RemoteColConfig                      string
 	RemoteEmptyCompose                   string
 	RemoteConfirmDownTitle               string
